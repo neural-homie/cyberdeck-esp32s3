@@ -138,17 +138,30 @@ int Canvas::textCenter(int xCenter, int y, const char* s, uint16_t c, int scale)
 static inline bool lit(uint16_t c) { return ((c >> 5) & 63) >= 32 && c != C_INK; }
 static inline int green(uint16_t c) { return (c >> 5) & 63; }
 
-void composeRow(const uint16_t* fb, int y, uint8_t* out, bool glow, bool scanlines) {
+void composeRow(const uint16_t* fb, int y, uint8_t* out, bool glow, bool scanlines, int x0, int x1) {
   const uint16_t* row = fb + y * SCREEN_W;
+  if (!glow) {                                  // several times faster, for the game: neighbours don't matter
+    const bool dark = scanlines && (y & 1);
+    uint16_t last = 0, shown = 0;               // colours come in runs, so work each one out once
+    for (int x = x0; x < x1; x++) {
+      if (row[x] != last) {
+        last = row[x];
+        shown = dark && green(last) < 20 ? mix565(last, 0, 52) : last;
+      }
+      *out++ = shown >> 8;
+      *out++ = shown & 0xFF;
+    }
+    return;
+  }
   const uint16_t* up1 = y > 0 ? row - SCREEN_W : nullptr;
   const uint16_t* dn1 = y < SCREEN_H - 1 ? row + SCREEN_W : nullptr;
   const uint16_t* up2 = y > 1 ? row - 2 * SCREEN_W : nullptr;
   const uint16_t* dn2 = y < SCREEN_H - 2 ? row + 2 * SCREEN_W : nullptr;
 
-  for (int x = 0; x < SCREEN_W; x++) {
+  for (int x = x0; x < x1; x++) {
     uint16_t c = row[x];
     bool isLit = lit(c);
-    if (glow && !isLit && c != C_INK) {
+    if (!isLit && c != C_INK) {
       // Strongest lit neighbour wins: edge-adjacent, then diagonal, then two pixels away.
       uint16_t src = 0; int best = -1, weight = 0;
       #define TRY(p, w) { uint16_t n = (p); if (lit(n) && green(n) * (w) > best) { best = green(n) * (w); src = n; weight = (w); } }
@@ -173,7 +186,7 @@ void composeRow(const uint16_t* fb, int y, uint8_t* out, bool glow, bool scanlin
     }
     // ~20% darker on odd rows. Only background is darkened, so even dim text stays sharp.
     if (scanlines && (y & 1) && green(row[x]) < 20) c = mix565(c, 0, 52);
-    out[2 * x] = c >> 8;
-    out[2 * x + 1] = c & 0xFF;
+    *out++ = c >> 8;
+    *out++ = c & 0xFF;
   }
 }

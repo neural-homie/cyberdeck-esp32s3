@@ -34,6 +34,10 @@
 #define PIN_RADIO_BUSY  13
 #define PIN_RADIO_RST   17
 #define PIN_RADIO_DIO1  45
+#define RADIO_IS_SX1278  0   // SX1262
+#define RADIO_OPTIONAL   0   // soldered on, so a silent radio is a fault
+#define RADIO_NAME       "SX1262"
+#define RADIO_FREQ_MHZ   LORA_FREQ_MHZ
 #define PIN_BALL_RIGHT   2
 #define PIN_BALL_UP      3
 #define PIN_BALL_LEFT    1
@@ -47,12 +51,12 @@
 // ---- LCDWiki ES3C28P (from the ES3C28P/ES3N28P user manual schematic) -------
 // ESP32-S3R8 (8 MB octal PSRAM), 16 MB flash, ILI9341V 240x320 IPS on SPI,
 // FT6336G capacitive touch (I2C 0x38), ES8311 codec (I2C 0x18), SDIO microSD,
-// WS2812-style RGB LED, BOOT key. No keyboard, no trackball, no LoRa radio.
+// WS2812-style RGB LED, BOOT key. No keyboard, no trackball. LoRa only with an add-on Ra-01 module.
 #define BOARD_NAME        "ES3C28P"
 #define HAS_KEYBOARD      0
 #define HAS_TRACKBALL     0
 #define HAS_TOUCH         1
-#define HAS_LORA          0
+#define HAS_LORA          ES3C28P_RA01   // config.h
 #define SD_OVER_SPI       0   // 4-bit SDIO on its own pins
 #define TFT_IS_ILI9341    1
 #define BACKLIGHT_PWM     1
@@ -77,6 +81,18 @@
 #define PIN_SD_D3       47
 #define PIN_LED_RGB     42
 #define PIN_AUDIO_EN     1   // FM8002E amp shutdown, low = on. Left alone (pulled high = off)
+// Ai-Thinker Ra-01 (SX1278) add-on, on its own SPI bus. "Expand", "UART" and "I2C" are the 4-pin sockets.
+// Power: I2C socket pin 1 = 3.3 V, pin 2 = GND. NOT UART socket pin 1, which carries 5 V.
+#define PIN_RADIO_CS     2   // Expand 1 -> NSS
+#define PIN_RADIO_MOSI   3   // Expand 2 -> MOSI
+#define PIN_RADIO_SCK   14   // Expand 3 -> SCK
+#define PIN_RADIO_MISO  21   // Expand 4 -> MISO
+#define PIN_RADIO_RST   43   // UART 3 (TX) -> RESET. The boot ROM's log toggles it, before we reset the module
+#define PIN_RADIO_DIO0  44   // UART 4 (RX) -> DIO0
+#define RADIO_IS_SX1278  1
+#define RADIO_OPTIONAL   1   // not answering = not fitted
+#define RADIO_NAME       "SX1278"
+#define RADIO_FREQ_MHZ   RA01_FREQ_MHZ
 #define PIN_BUTTON       0   // BOOT key, free after boot
 #define BUTTON_EVENT     EV_LEFT
 // ILI9341V landscape. 0x68 = MX|MV|BGR (LCDWiki direction 1); 0xA8 = the other way up.

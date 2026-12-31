@@ -12,10 +12,13 @@
 
 #include "gfx.h"
 #include "ui.h"
+#include "notes.h"
+#include "doodle.h"
 #include "config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <string>
 #include <vector>
 
@@ -90,7 +93,7 @@ static std::vector<uint8_t> render(const UiState& s) {
   std::vector<uint8_t> rgb(SCREEN_W * SCREEN_H * 3);
   uint8_t row[SCREEN_W * 2];
   for (int y = 0; y < SCREEN_H; y++) {
-    composeRow(fb, y, row, s.glow, s.scanlines);
+    composeRow(fb, y, row, uiGlow(s), s.scanlines);
     for (int x = 0; x < SCREEN_W; x++) {
       uint16_t c = (row[2 * x] << 8) | row[2 * x + 1];
       uint8_t r = (c >> 11) << 3, gg = ((c >> 5) & 63) << 2, bb = (c & 31) << 3;
@@ -159,20 +162,139 @@ static void files(UiState& s) {
   s.sdUsedGB = 3.2f; s.sdTotalGB = 29.7f;
 }
 
+static const char* const NOTE_TEXT =
+  "packing list\n\n- spare 18650 cells x4\n- usb-c cable, the long one\n- ra-01 module and antenna\n"
+  "- headlamp, tape, zip ties\n\nmeet the others at the water tank by 9, then walk over to the scrap tower together. "
+  "bring the good speaker if it still holds a charge.";
+
+static void notes(UiState& s) {
+  const char* tt[] = {"packing list", "ideas for the next build", "wifi at the shop: ask sam", "call the parts place monday",
+                      "frequencies to try", "groceries", "lyrics?", "book list"};
+  uint16_t sz[] = {272, 1204, 61, 38, 415, 92, 733, 150};
+  s.notesOk = true;
+  s.noteCount = 8;
+  for (int i = 0; i < 8; i++) {
+    s.notes[i].id = 9 - i; s.notes[i].size = sz[i];
+    snprintf(s.notes[i].title, sizeof s.notes[i].title, "%s", tt[i]);
+  }
+}
+
+// A note open in the editor with the cursor at the end, and the on-screen keyboard up where there is one.
+static void note(UiState& s, const char* text, uint16_t id = 9) {
+  s.screen = SCR_NOTE;
+  s.noteId = id;
+  snprintf(s.note, sizeof s.note, "%s", text);
+  s.noteCur = (int)strlen(s.note);
+  s.kbOpen = true;
+  s.ms = 5700;
+  noteShowCursor(s);
+}
+
+// ---- doodles, drawn with the real pen code
+static uint8_t doodlePx[DOODLE_BYTES], doodleUndoPx[DOODLE_UNDO * DOODLE_BYTES], doodleThumbs[MAX_DOODLES * THUMB_BYTES];
+
+static void doodleBuffers(UiState& s) {
+  memset(doodlePx, 0, sizeof doodlePx);
+  s.doodle = doodlePx; s.doodleUndo = doodleUndoPx; s.doodleThumbs = doodleThumbs;
+  s.notesOk = true;
+}
+
+static void stroke(UiState& s, char color, int size, std::vector<std::pair<int, int>> pts) {
+  DoodleArea a;
+  if (color == 'e') s.doodleErase = true; else doodleKey(s, color);
+  s.doodleSize = size;
+  for (auto& p : pts) doodlePenTo(s, p.first, p.second, a);
+  s.doodlePen = false;
+}
+
+static void arc(UiState& s, char color, int size, int cx, int cy, int rx, int ry, float from = 0, float to = 6.3f) {
+  std::vector<std::pair<int, int>> pts;
+  for (float a = from; a <= to; a += 0.15f) pts.push_back({cx + (int)(cosf(a) * rx), cy + (int)(sinf(a) * ry)});
+  stroke(s, color, size, pts);
+}
+
+static void picture(UiState& s, int which) {
+  memset(s.doodle, 0, DOODLE_BYTES);
+  switch (which % 4) {
+    case 0:                                          // desert: sun, dunes, cactus
+      arc(s, '3', 2, 250, 45, 22, 22);
+      stroke(s, '2', 1, {{0, 160}, {50, 148}, {110, 162}, {180, 146}, {250, 160}, {319, 150}});
+      stroke(s, '1', 2, {{90, 158}, {91, 60}});
+      stroke(s, '1', 2, {{91, 115}, {62, 112}, {60, 85}});
+      stroke(s, '1', 2, {{91, 100}, {120, 98}, {122, 72}});
+      stroke(s, '4', 0, {{86, 54}, {91, 46}, {96, 54}});
+      break;
+    case 1:                                          // saucer with a beam
+      arc(s, '2', 1, 160, 70, 70, 18);
+      arc(s, '1', 1, 160, 58, 32, 26, 3.14f, 6.3f);
+      stroke(s, '3', 0, {{125, 92}, {95, 180}, {225, 180}, {195, 92}});
+      stroke(s, '4', 2, {{120, 71}, {121, 71}}); stroke(s, '4', 2, {{160, 76}, {161, 76}}); stroke(s, '4', 2, {{200, 71}, {201, 71}});
+      break;
+    case 2:                                          // face
+      arc(s, '1', 2, 160, 100, 75, 75);
+      stroke(s, '3', 2, {{135, 75}, {135, 88}}); stroke(s, '3', 2, {{185, 75}, {185, 88}});
+      arc(s, '4', 1, 160, 105, 42, 35, 0.3f, 2.9f);
+      break;
+    case 3:                                          // handwriting-size scribble
+      for (int i = 0; i < 5; i++) arc(s, "12341"[i], 0, 50 + i * 55, 100, 24, 40);
+      stroke(s, '2', 0, {{20, 170}, {80, 160}, {140, 172}, {200, 160}, {300, 170}});
+      break;
+  }
+}
+
+static void doodles(UiState& s, int n) {
+  s.screen = SCR_DOODLES;
+  doodleBuffers(s);
+  s.doodleCount = n;
+  for (int i = 0; i < n; i++) {
+    picture(s, i);
+    s.doodles[i] = n - i;
+    doodleThumb(s.doodle, s.doodleThumbs + i * THUMB_BYTES);
+  }
+}
+
+static void doodle(UiState& s, int which) {
+  s.screen = SCR_DOODLE;
+  doodleBuffers(s);
+  s.doodleId = 1;
+  picture(s, which);
+}
+
+// ---- RUNNER, played with the real rules
+static void hold(UiState& s, uint8_t keys, int steps, uint8_t pressed = 0) {
+  for (int i = 0; i < steps; i++) runnerStep(s.run, keys, i ? 0 : pressed);
+}
+
+// A run in progress, standing on whatever is under this column.
+static void runner(UiState& s, int col, int row = 0, int settle = 60) {
+  s.screen = SCR_RUNNER;
+  runnerOpen(s.run);
+  hold(s, 0, 1, RK_JUMP);
+  s.run.x = (col * RUN_TILE) << 8;
+  s.run.y = (row * RUN_TILE) << 8;
+  hold(s, 0, settle);
+}
+
+// The ES3C28P with its Ra-01 module answering. Without this, touch scenes show the board on its own.
+static void ra01(UiState& s) {
+  s.hasRadio = true; s.radioOk = true; s.radioName = "SX1278"; s.freqMhz = RA01_FREQ_MHZ;
+}
+
 struct Scene { const char* name; void (*setup)(UiState&); bool touchOnly = false; };
 
 static const Scene SCENES[] = {
   {"home", [](UiState& s) { s.screen = SCR_HOME; }},
   {"home_unread", [](UiState& s) { s.screen = SCR_HOME; s.menuSel = 2; s.unread = 2; s.ms = 5600; }},
+  {"home_scrolled", [](UiState& s) { s.screen = SCR_HOME; s.menuSel = 7; s.menuTop = 2; }},
   {"home_lowbatt", [](UiState& s) { s.screen = SCR_HOME; s.battPct = 9; s.radioOk = false; s.sdOk = false; }},
   {"boot", [](UiState& s) {
      s.screen = SCR_BOOT; s.ms = 1250;
      const char* tdeck[] = {"DISPLAY", "KEYBOARD", "TRACKBALL", "LORA SX1262", "SD CARD", "BATTERY", "SYSTEM"};
-     const char* touch[] = {"DISPLAY", "TOUCH", "SD CARD", "BATTERY", "SYSTEM"};
-     uint8_t stT[] = {1, 1, 1, 1, 3, 0, 0}, stP[] = {1, 1, 3, 0, 0};
+     const char* touch[] = {"DISPLAY", "TOUCH", "LORA SX1278", "SD CARD", "BATTERY", "SYSTEM"};
+     uint8_t stT[] = {1, 1, 1, 1, 3, 0, 0}, stP[] = {1, 1, 3, 3, 0, 0};
      const char** bl = s.touchUi ? touch : tdeck;
      uint8_t* st = s.touchUi ? stP : stT;
-     s.bootCount = s.touchUi ? 4 : 6;
+     s.bootCount = s.touchUi ? 5 : 6;
      for (int i = 0; i < s.bootTotal; i++) { snprintf(s.boot[i].label, sizeof s.boot[i].label, "%s", bl[i]); s.boot[i].status = st[i]; }
    }},
   {"system", [](UiState& s) { s.screen = SCR_SYSTEM; }},
@@ -190,8 +312,60 @@ static const Scene SCENES[] = {
    }},
   {"comms_empty", [](UiState& s) { s.screen = SCR_COMMS; s.ms = 0; }},
   {"tools", [](UiState& s) { s.screen = SCR_TOOLS; }},
+  {"notes", [](UiState& s) { s.screen = SCR_NOTES; notes(s); s.noteSel = 1; }},
+  {"notes_empty", [](UiState& s) { s.screen = SCR_NOTES; s.notesOk = true; }},
+  {"notes_delete", [](UiState& s) { s.screen = SCR_NOTES; notes(s); s.noteSel = 2; s.confirm = !s.touchUi; s.noteTop = s.touchUi ? 2 : 0; }},
+  {"notes_error", [](UiState& s) { s.screen = SCR_NOTES; s.confirm = true; }},
+  {"note", [](UiState& s) { note(s, NOTE_TEXT); s.kbOpen = false; s.noteLine = 0; }},
+  {"note_new", [](UiState& s) { note(s, "", 0); }},
+  {"note_typing", [](UiState& s) { note(s, NOTE_TEXT); s.noteDirty = true; s.kbPress = 'g'; s.kbPressMs = s.ms - 50; }, true},
+  {"note_numbers", [](UiState& s) { note(s, "channel 7 at 10:45"); s.kbLayer = 1; s.noteCur = 9; }, true},
+  {"note_symbols", [](UiState& s) { note(s, "a[0] = 50%"); s.kbLayer = 2; }, true},
+  {"note_delete", [](UiState& s) { note(s, "groceries\n\neggs, coffee"); s.kbOpen = false; s.confirm = true; }, true},
+  {"doodles", [](UiState& s) { doodles(s, 6); s.doodleSel = 2; }},
+  {"doodles_empty", [](UiState& s) { doodles(s, 0); }},
+  {"doodles_delete", [](UiState& s) { doodles(s, 14); s.doodleTop = 2; s.doodleSel = 10; s.confirm = true; }},
+  {"doodles_full", [](UiState& s) { doodles(s, MAX_DOODLES); }},
+  {"doodles_error", [](UiState& s) { s.screen = SCR_DOODLES; s.confirm = true; }},
+  {"doodle", [](UiState& s) { doodle(s, 0); doodleKey(s, '3'); s.doodleX = 236; s.doodleY = 60; }},
+  {"doodle_new", [](UiState& s) { s.screen = SCR_DOODLE; doodleBuffers(s); }},
+  {"doodle_eraser", [](UiState& s) { doodle(s, 1); stroke(s, 'e', 2, {{60, 60}, {130, 110}}); }},
+  {"doodle_failed", [](UiState& s) { doodle(s, 2); s.doodleFailed = true; s.doodlePen = true; }},
+  {"runner_title", [](UiState& s) { s.screen = SCR_RUNNER; s.run.best = 9470; s.run.fastest = 4391; runnerOpen(s.run); hold(s, 0, 20); }},
+  {"runner", [](UiState& s) { runner(s, 24); hold(s, RK_RIGHT, 14); hold(s, RK_RIGHT | RK_JUMP, 17, RK_JUMP); }},
+  {"runner_blocks", [](UiState& s) { runner(s, 34, 7, 10); hold(s, RK_JUMP, 34, RK_JUMP); }},
+  {"runner_shield", [](UiState& s) { runner(s, 127, 4); s.run.shield = true; s.run.score = 4300; s.run.chips = 21; hold(s, RK_RIGHT, 12); }},
+  {"runner_steps", [](UiState& s) { runner(s, 146); hold(s, RK_RIGHT, 60); hold(s, RK_RIGHT | RK_JUMP, 20, RK_JUMP); }},
+  {"runner_girders", [](UiState& s) { runner(s, 185, 4); hold(s, 0, 30); hold(s, RK_RIGHT | RK_JUMP, 24, RK_JUMP); }},
+  {"runner_hit", [](UiState& s) { runner(s, 118); hold(s, RK_RIGHT, 90); }},
+  {"runner_paused", [](UiState& s) { runner(s, 44); runnerBack(s.run); hold(s, 0, 1); }},
+  {"runner_clear", [](UiState& s) { runner(s, 208, 2); s.run.score = 5200; s.run.chips = 36; s.run.played = 3904; s.run.vx = 448; hold(s, RK_RIGHT, 12); hold(s, RK_RIGHT | RK_JUMP, 60, RK_JUMP); hold(s, 0, 60); }},
+  {"runner_over", [](UiState& s) { runner(s, 60); s.run.lives = 1; s.run.best = 9470; s.run.score = 1900; s.run.timeLeft = 1; hold(s, 0, 140); }},
   {"files", [](UiState& s) { s.screen = SCR_FILES; files(s); s.fileSel = 4; }},
   {"files_nocard", [](UiState& s) { s.screen = SCR_FILES; s.sdOk = false; }},
+  {"ra01_home", [](UiState& s) { s.screen = SCR_HOME; ra01(s); s.menuSel = 0; s.unread = 1; s.ms = 5600; }, true},
+  {"ra01_system", [](UiState& s) { s.screen = SCR_SYSTEM; ra01(s); }, true},
+  {"ra01_comms", [](UiState& s) {
+     s.screen = SCR_COMMS; ra01(s);
+     chat(s, 0, "-- RADIO ONLINE 433.3 MHZ --");
+     chat(s, 1, "YOU: PING");
+     chat(s, 2, "DECK-11C0: got your ping, loud and", -78);
+     chat(s, 2, "  clear");
+     for (int i = 0; i < 9; i++) chat(s, 2, "DECK-9B22: filling the list", -96 - i);
+   }, true},
+  {"ra01_comms_typing", [](UiState& s) {
+     s.screen = SCR_COMMS; ra01(s); s.kbOpen = true; s.ms = 5700;
+     chat(s, 0, "-- RADIO ONLINE 433.3 MHZ --");
+     chat(s, 2, "DECK-11C0: anyone near the main stage?", -78);
+     chat(s, 1, "YOU: yeah by the scrap tower");
+     chat(s, 2, "DECK-11C0: water tank in 10", -81);
+     snprintf(s.input, sizeof s.input, "on my way");
+   }, true},
+  {"ra01_comms_empty", [](UiState& s) { s.screen = SCR_COMMS; ra01(s); }, true},
+  {"ra01_comms_fail", [](UiState& s) {
+     s.screen = SCR_COMMS; ra01(s); s.radioOk = false; chat(s, 0, "-- RADIO INIT FAILED (-16) --");
+   }, true},
+  {"ra01_tools", [](UiState& s) { s.screen = SCR_TOOLS; ra01(s); }, true},
   {"touchcal", [](UiState& s) { s.screen = SCR_TOUCHCAL; s.calStep = 1; s.ms = 300; }, true},
   {"touchcal_retry", [](UiState& s) { s.screen = SCR_TOUCHCAL; s.calStep = 0; s.calFailed = true; s.ms = 300; }, true},
 };
@@ -201,7 +375,8 @@ struct Profile { const char* prefix; const char* sheet; void (*apply)(UiState&);
 static const Profile PROFILES[] = {
   {"", "all.png", [](UiState&) {}},
   {"es3c28p_", "all_es3c28p.png", [](UiState& s) {
-     s.touchUi = true; s.hasRadio = false; s.radioOk = false; s.boardName = "ES3C28P"; s.bootTotal = 5;
+     s.touchUi = true; s.hasRadio = false; s.radioOk = false; s.radioAddon = true;
+     s.boardName = "ES3C28P"; s.bootTotal = 6;
    }},
 };
 
@@ -250,7 +425,8 @@ int main(int argc, char** argv) {
     }
     if (!only) {
       std::string path = std::string(out) + "/" + prof.sheet;
-      if (!writePng(path.c_str(), sheet, SW, SH)) return 1;
+      int usedH = (cell + cols - 1) / cols * (SCREEN_H + pad) + pad;   // profiles have different scene counts
+      if (!writePng(path.c_str(), sheet, SW, usedH)) return 1;
       printf("%s\n", path.c_str());
     }
   }

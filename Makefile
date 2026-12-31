@@ -60,7 +60,7 @@ monitor: check-port
 
 preview:
 	@mkdir -p $(BUILD)/preview
-	$(CXX) -std=c++17 -O2 -Wall -Wextra -ICyberdeck tools/preview/preview.cpp Cyberdeck/gfx.cpp Cyberdeck/ui.cpp -o $(BUILD)/preview/render
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -ICyberdeck tools/preview/preview.cpp Cyberdeck/gfx.cpp Cyberdeck/ui.cpp Cyberdeck/notes.cpp Cyberdeck/doodle.cpp Cyberdeck/runner.cpp Cyberdeck/runner_art.cpp -o $(BUILD)/preview/render
 	$(BUILD)/preview/render $(BUILD)/preview
 
 # --clean: arduino-cli otherwise reuses a cached core.a built without PREFIX_MAP

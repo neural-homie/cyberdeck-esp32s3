@@ -1,27 +1,35 @@
 // ===========================================================================
 //  CYBERDECK firmware for ESP32-S3 handhelds
 //    - LILYGO T-Deck / T-Deck Plus (keyboard, trackball, LoRa)
-//    - LCDWiki 2.8" ES3C28P touch display (touchscreen, BOOT key, no radio)
+//    - LCDWiki 2.8" ES3C28P touch display (touchscreen, BOOT key, optional Ra-01 LoRa module)
 //  Pick the board in config.h or with `make build BOARD=...`; pins are in boards.h.
 //
 //  Board:  ESP32S3 Dev Module, USB CDC On Boot: Enabled,
 //          Flash Size: 16MB, PSRAM: OPI PSRAM, Partition: 16M Flash (3MB APP/9.9MB FATFS)
-//  Library: RadioLib (Library Manager, T-Deck only)
+//  Library: RadioLib (Library Manager)
 //
 //  Controls (T-Deck)
 //    Trackball up/down ... move          Trackball click / Enter ... select
 //    Trackball left ...... back          Backspace ................ back
 //    COMMS: type on the keyboard, Enter sends over LoRa
+//    NOTES: D deletes the selected note. In a note, just type; up/down/right move the cursor
+//    DOODLE: roll to move, click for pen down/up, keys 1-4 S E U C for the tools, Backspace goes back
+//    RUNNER: A / D or roll to run, S or roll down to stop, Space or click to jump, Backspace pauses
 //  Controls (touch boards)
 //    Tap an item to open it, drag lists to scroll, tap the "<" title or swipe right to go back.
 //    BOOT key also goes back.
+//    NOTES and COMMS (with a Ra-01): tap the text to open the on-screen keyboard
+//    DOODLE: draw with a finger, tap the strip below for the tools
+//    RUNNER: hold the arrows to run and JUMP to jump, with both thumbs. "<" pauses
 // ===========================================================================
 #include <Arduino.h>
 #include <algorithm>
+#include <atomic>
 #include <SPI.h>
 #include <Wire.h>
 #include <WiFi.h>
 #include <Preferences.h>
+#include <LittleFS.h>
 #include "config.h"
 #include "boards.h"
 #if SD_OVER_SPI
@@ -36,19 +44,25 @@
 #endif
 #include "gfx.h"
 #include "ui.h"
+#include "notes.h"
+#include "doodle.h"
 
 // ---- types used in function signatures (must precede the first function) ---
 enum Ev { EV_UP, EV_DOWN, EV_LEFT, EV_RIGHT, EV_CLICK, EV_KEY };
 static void handle(Ev e, char key = 0);
 
 static void openScreen(Screen next);
+static void moveList(int& sel, int& scroll, int count, int rows, int delta);
+static void moveDoodleSel(int delta);
 
 #if HAS_TOUCH
-enum TouchKind : uint8_t { TE_TAP, TE_STEP, TE_BACK, TE_BUTTON, TE_CAL };
+enum TouchKind : uint8_t { TE_TAP, TE_STEP, TE_BACK, TE_BUTTON, TE_CAL, TE_KEY, TE_REPEAT, TE_PEN, TE_PENUP };
 struct TouchEv { TouchKind kind; int16_t x, y, rawX, rawY; };   // TE_STEP: x = +1 (down) / -1 (up)
+struct TouchPt { int x, y, rawX, rawY; };
 #endif
 
-// Serial log for bring-up (115200, `make monitor`). Skipped when no USB host is listening.
+// Serial log for bring-up (115200, `make monitor`). Skipped when no USB host is listening, and lines are
+// dropped rather than waited for when the host stops reading (see setup()).
 #define LOG(...) do { if (Serial) Serial.printf(__VA_ARGS__); } while (0)
 
 // ---- globals ---------------------------------------------------------------
@@ -59,11 +73,21 @@ static bool dirty = true;
 static uint32_t lastFrame = 0;
 static uint32_t drawUs = 0, pushUs = 0;   // last frame timings, for the [stat] log
 static uint32_t battRawMv = 0;            // ADC pin mV before the x2 divider correction
+static uint32_t noteEditMs = 0;           // last change to the open note, for the autosave
+static uint32_t doodleEditMs = 0;         // same for the open doodle
+static std::atomic<uint8_t> padHeld{0}, padPressed{0};   // RUNNER: RunKey bits down now / gone down since the last step
 static int radioErr = 0;                  // RadioLib begin() result (0 on boards without a radio)
 static Preferences prefs;
 
 #if HAS_LORA
+#if RADIO_IS_SX1278
+static SPIClass radioSPI(HSPI);           // the display has the default bus to itself
+SX1278 radio = new Module(PIN_RADIO_CS, PIN_RADIO_DIO0, PIN_RADIO_RST, RADIOLIB_NC, radioSPI);
+static_assert(RADIO_FREQ_MHZ >= 410 && RADIO_FREQ_MHZ <= 525, "The Ra-01 covers 410-525 MHz: check RA01_FREQ_MHZ");
+static_assert(LORA_TX_DBM >= 2 && LORA_TX_DBM <= 17, "The Ra-01 takes LORA_TX_DBM 2..17");
+#else
 SX1262 radio = new Module(PIN_RADIO_CS, PIN_RADIO_DIO1, PIN_RADIO_RST, PIN_RADIO_BUSY, SPI);
+#endif
 static volatile bool radioFlag = false;
 static void IRAM_ATTR onRadio() { radioFlag = true; }
 #endif
@@ -168,17 +192,18 @@ static void logPanel() {
 }
 #endif
 
-static void pushFrame() {
-  static const uint8_t cols[4] = {0, 0, (SCREEN_W - 1) >> 8, (SCREEN_W - 1) & 0xFF};
-  static const uint8_t rows[4] = {0, 0, (SCREEN_H - 1) >> 8, (SCREEN_H - 1) & 0xFF};
+// Sends part of the framebuffer to the panel (x1, y1 exclusive).
+static void pushFrame(int x0, int y0, int x1, int y1) {
+  const uint8_t cols[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)((x1 - 1) >> 8), (uint8_t)(x1 - 1)};
+  const uint8_t rows[4] = {(uint8_t)(y0 >> 8), (uint8_t)y0, (uint8_t)((y1 - 1) >> 8), (uint8_t)(y1 - 1)};
   SPI.beginTransaction(tftSPI);
   digitalWrite(PIN_TFT_CS, LOW);
   tftCmd(0x2A, cols, 4);
   tftCmd(0x2B, rows, 4);
   tftCmd(0x2C);
-  for (int y = 0; y < SCREEN_H; y++) {
-    composeRow(fb, y, lineBuf, S.glow, S.scanlines);
-    SPI.writeBytes(lineBuf, sizeof lineBuf);
+  for (int y = y0; y < y1; y++) {
+    composeRow(fb, y, lineBuf, uiGlow(S), S.scanlines, x0, x1);
+    SPI.writeBytes(lineBuf, (x1 - x0) * 2);
   }
   digitalWrite(PIN_TFT_CS, HIGH);
   SPI.endTransaction();
@@ -204,16 +229,19 @@ static void setBacklight(uint8_t value) {
 #endif
 }
 
-static void render() {
+// Draws the whole screen, then shows all of it, or just one part to keep up with a pen (a full push takes ~92 ms).
+static void render(const DoodleArea* part = nullptr) {
   S.ms = millis();
   Canvas g;
   g.fb = fb;
   uint32_t t0 = micros();
   drawScreen(g, S);
   uint32_t t1 = micros();
-  pushFrame();
+  if (part) pushFrame(part->x0, part->y0, part->x1, part->y1);
+  else pushFrame(0, 0, SCREEN_W, SCREEN_H);
   drawUs = t1 - t0;
   pushUs = micros() - t1;
+  if (part) return;
   lastFrame = millis();
   dirty = false;
 }
@@ -308,7 +336,7 @@ static void pollScan() {
 }
 
 // ===========================================================================
-//  LoRa chat (boards with an SX1262)
+//  LoRa chat (SX1262 on the T-Deck, add-on Ra-01 / SX1278 on the ES3C28P)
 // ===========================================================================
 static void pushLine(uint8_t kind, const char* text, int16_t rssi) {
   if (S.chatCount == MAX_CHAT) {
@@ -351,9 +379,17 @@ static void addMessage(uint8_t kind, const char* from, const char* msg, int16_t 
 
 #if HAS_LORA
 static void initRadio() {
-  int st = radio.begin(LORA_FREQ_MHZ, LORA_BW_KHZ, LORA_SF, LORA_CR, LORA_SYNC_WORD, LORA_TX_DBM, 10);
+#if RADIO_IS_SX1278
+  radioSPI.begin(PIN_RADIO_SCK, PIN_RADIO_MISO, PIN_RADIO_MOSI);
+  gpio_pullup_en((gpio_num_t)PIN_RADIO_MISO);   // no module = steady 0xFF instead of a floating input
+#endif
+  int st = radio.begin(RADIO_FREQ_MHZ, LORA_BW_KHZ, LORA_SF, LORA_CR, LORA_SYNC_WORD, LORA_TX_DBM, 10);
   radioErr = st;
-  LOG("[radio] begin() = %d\n", st);
+  LOG("[radio] %s begin() = %d\n", RADIO_NAME, st);
+  if (RADIO_OPTIONAL && st == RADIOLIB_ERR_CHIP_NOT_FOUND) {
+    S.hasRadio = false;
+    return;
+  }
   if (st != RADIOLIB_ERR_NONE) {
     char e[40];
     snprintf(e, sizeof e, "-- RADIO INIT FAILED (%d) --", st);
@@ -364,9 +400,8 @@ static void initRadio() {
   radio.setPacketReceivedAction(onRadio);
   radio.startReceive();
   S.radioOk = true;
-  S.freqMhz = LORA_FREQ_MHZ;
   char m[40];
-  snprintf(m, sizeof m, "-- RADIO ONLINE %.1f MHZ --", LORA_FREQ_MHZ);
+  snprintf(m, sizeof m, "-- RADIO ONLINE %.1f MHZ --", RADIO_FREQ_MHZ);
   addMessage(0, nullptr, m, 0);
 }
 
@@ -397,7 +432,7 @@ static void sendMessage() {
   int n = snprintf(pkt, sizeof pkt, "%s|%s", S.callsign, S.input);
   if (n > (int)sizeof pkt - 1) n = sizeof pkt - 1;
   int st = radio.transmit((uint8_t*)pkt, n);
-  radioFlag = false;          // transmit-done also fires DIO1
+  radioFlag = false;          // transmit-done fires the same interrupt
   radio.startReceive();
   if (st == RADIOLIB_ERR_NONE) addMessage(1, "YOU", S.input, 0);
   else {
@@ -461,6 +496,193 @@ static void loadDir() {
 }
 
 // ===========================================================================
+//  Notes: one text file each, in internal flash. The 9.9 MB "ffat" data partition holds only these and the
+//  doodles. It is formatted as LittleFS because a reset or an empty battery in the middle of a save can't damage it.
+// ===========================================================================
+static String notePath(uint16_t id) { return "/" + String(id) + ".txt"; }
+
+// Formats on the very first use, or when told to erase. Later failures are reported, not wiped.
+static bool mountNotes(bool erase = false) {
+  if (S.notesOk) return true;
+  uint32_t t0 = millis();
+  S.notesOk = LittleFS.begin(erase || !prefs.getBool("notes", false), "/notes", 4, "ffat");
+  if (S.notesOk) prefs.putBool("notes", true);
+  LOG("[notes] %s in %lu ms\n", S.notesOk ? "mounted" : "MOUNT FAILED", (unsigned long)(millis() - t0));
+  return S.notesOk;
+}
+
+// Reads the list, newest first, and selects the note with this id (or keeps the selection in range).
+static void loadNotes(uint16_t selectId = 0) {
+  S.noteCount = 0;
+  File dir = LittleFS.open("/");
+  for (File f = dir.openNextFile(); f && S.noteCount < MAX_NOTES; f = dir.openNextFile()) {
+    int id = atoi(f.name());
+    if (id > 0 && !f.isDirectory()) {
+      char head[128];
+      int n = f.read((uint8_t*)head, sizeof head - 1);
+      head[n > 0 ? n : 0] = 0;
+      NoteInfo& e = S.notes[S.noteCount++];
+      e.id = id;
+      e.size = f.size();
+      noteTitle(head, e.title, sizeof e.title);
+    }
+    f.close();
+  }
+  dir.close();
+  std::sort(S.notes, S.notes + S.noteCount, [](const NoteInfo& a, const NoteInfo& b) { return a.id > b.id; });
+  for (int i = 0; i < S.noteCount; i++) if (S.notes[i].id == selectId) S.noteSel = i + 1;
+  moveList(S.noteSel, S.noteTop, S.noteCount + 1, NOTE_ROWS, 0);
+}
+
+// Writes the open note if it changed. A note with nothing in it is removed instead.
+static bool saveNote() {
+  if (!S.noteDirty) return true;
+  bool ok = true;
+  if (noteBlank(S.note)) {
+    if (S.noteId) LittleFS.remove(notePath(S.noteId));
+    S.noteId = 0;
+  } else {
+    if (!S.noteId) S.noteId = S.noteCount ? S.notes[0].id + 1 : 1;
+    size_t len = strlen(S.note);
+    File f = LittleFS.open(notePath(S.noteId), "w");
+    ok = f && f.write((const uint8_t*)S.note, len) == len;
+    f.close();
+    LOG("[notes] save %u: %u chars %s\n", S.noteId, (unsigned)len, ok ? "ok" : "FAILED");
+  }
+  S.noteDirty = !ok;
+  S.noteFailed = !ok;
+  noteEditMs = millis();
+  dirty = true;
+  return ok;
+}
+
+// id 0 = start a new note
+static void openNote(uint16_t id) {
+  size_t n = 0;
+  if (id) {
+    File f = LittleFS.open(notePath(id));
+    if (f) n = f.read((uint8_t*)S.note, NOTE_MAX);
+    f.close();
+  }
+  S.note[n] = 0;
+  S.noteId = id;
+  S.noteCur = n;
+  S.noteLine = 0;
+  S.noteDirty = S.noteFailed = false;
+  openScreen(SCR_NOTE);
+  S.kbOpen = !id;                     // a new note is for writing, an old one opens for reading
+  if (!S.touchUi) noteShowCursor(S);
+}
+
+static void deleteNote(uint16_t id) {
+  bool ok = LittleFS.remove(notePath(id));
+  LOG("[notes] delete %u %s\n", id, ok ? "ok" : "FAILED");
+}
+
+// ===========================================================================
+//  Doodles: /doodles/<id>.rle on the same storage as the notes (format in doodle.h)
+// ===========================================================================
+static uint8_t* doodleFile = nullptr;     // one encoded doodle, DOODLE_FILE_MAX bytes
+
+static String doodlePath(uint16_t id) { return "/doodles/" + String(id) + ".rle"; }
+
+// The canvas, its undo steps and the thumbnails: ~960 KB of PSRAM, taken when DOODLE is first opened.
+static bool initDoodles() {
+  if (S.doodle) return true;
+  uint8_t* p = (uint8_t*)ps_malloc((1 + DOODLE_UNDO) * DOODLE_BYTES + MAX_DOODLES * THUMB_BYTES + DOODLE_FILE_MAX);
+  if (!p) { LOG("[doodle] not enough PSRAM\n"); return false; }
+  S.doodleUndo = p + DOODLE_BYTES;
+  S.doodleThumbs = S.doodleUndo + DOODLE_UNDO * DOODLE_BYTES;
+  doodleFile = S.doodleThumbs + MAX_DOODLES * THUMB_BYTES;
+  S.doodle = p;
+  return true;
+}
+
+// Reads a doodle onto the canvas. A damaged one comes out partly or wholly empty.
+static bool readDoodle(uint16_t id) {
+  size_t n = 0;
+  File f = LittleFS.open(doodlePath(id));
+  if (f) n = f.read(doodleFile, DOODLE_FILE_MAX);
+  f.close();
+  bool ok = doodleDecode(doodleFile, n, S.doodle);
+  if (!ok) LOG("[doodle] %u is damaged (%u bytes)\n", id, (unsigned)n);
+  return ok;
+}
+
+// Fills the gallery, newest first, and selects the doodle with this id (or keeps the selection in range).
+// Thumbnails are made from the files, using the canvas as scratch space, so no doodle can be open.
+static void loadDoodles(uint16_t selectId = 0) {
+  uint32_t t0 = millis();
+  S.doodleCount = 0;
+  File dir;
+  if (LittleFS.exists("/doodles")) dir = LittleFS.open("/doodles");
+  if (dir) {
+    for (File f = dir.openNextFile(); f && S.doodleCount < MAX_DOODLES; f = dir.openNextFile()) {
+      int id = atoi(f.name());
+      if (id > 0 && !f.isDirectory()) S.doodles[S.doodleCount++] = id;
+      f.close();
+    }
+    dir.close();
+  }
+  std::sort(S.doodles, S.doodles + S.doodleCount, [](uint16_t a, uint16_t b) { return a > b; });
+  for (int i = 0; i < S.doodleCount; i++) {
+    readDoodle(S.doodles[i]);
+    doodleThumb(S.doodle, S.doodleThumbs + i * THUMB_BYTES);
+    if (S.doodles[i] == selectId) S.doodleSel = i + 1;
+  }
+  moveDoodleSel(0);
+  LOG("[doodle] %d in the gallery, read in %lu ms\n", S.doodleCount, (unsigned long)(millis() - t0));
+}
+
+// Moves the gallery selection by cells and scrolls to it.
+static void moveDoodleSel(int delta) {
+  S.doodleSel = constrain(S.doodleSel + delta, 0, S.doodleCount);
+  int row = S.doodleSel / DOODLE_COLS;
+  moveList(row, S.doodleTop, S.doodleCount / DOODLE_COLS + 1, DOODLE_ROWS, 0);
+}
+
+// Writes the open doodle if it changed. An empty canvas is removed instead.
+static bool saveDoodle() {
+  if (!S.doodleDirty) return true;
+  bool ok = true, failedBefore = S.doodleFailed;
+  uint32_t t0 = millis();
+  if (doodleBlank(S)) {
+    if (S.doodleId) LittleFS.remove(doodlePath(S.doodleId));
+    S.doodleId = 0;
+  } else {
+    if (!S.doodleId) S.doodleId = S.doodleCount ? S.doodles[0] + 1 : 1;
+    size_t n = doodleEncode(S.doodle, doodleFile);
+    File f = LittleFS.open(doodlePath(S.doodleId), "w", true);     // true: makes the folder the first time
+    ok = f && f.write(doodleFile, n) == n;
+    f.close();
+    LOG("[doodle] save %u: %u bytes in %lu ms %s\n", S.doodleId, (unsigned)n, (unsigned long)(millis() - t0),
+        ok ? "ok" : "FAILED");
+  }
+  S.doodleDirty = !ok;
+  S.doodleFailed = !ok;
+  doodleEditMs = millis();
+  if (S.doodleFailed != failedBefore) dirty = true;    // otherwise nothing on screen changed
+  return ok;
+}
+
+// id 0 = start a new doodle
+static void openDoodle(uint16_t id) {
+  if (id) readDoodle(id);
+  else memset(S.doodle, 0, DOODLE_BYTES);
+  S.doodleId = id;
+  S.doodleUndoNext = S.doodleUndoCount = 0;
+  S.doodleDirty = S.doodleFailed = S.doodleErase = S.doodlePen = false;
+  S.doodleX = DOODLE_W / 2;
+  S.doodleY = DOODLE_H / 2;
+  openScreen(SCR_DOODLE);
+}
+
+// Shows a finished bit of drawing right away, unless a full redraw is due anyway.
+static void showDoodle(const DoodleArea& area) {
+  if (!dirty && !area.empty()) render(&area);
+}
+
+// ===========================================================================
 //  Input: T-Deck trackball + click + I2C keyboard
 // ===========================================================================
 #if HAS_TRACKBALL
@@ -489,8 +711,16 @@ static void pollTrackball() {
   if (u | d | l | r) lastMove = now;
   else if (now - lastMove > 400) accX = accY = 0;   // forget stray ticks
 
-  accY += d - u;
-  accX += r - l;
+  if (S.screen == SCR_DOODLE) {                      // every tick moves the pen
+    accX = accY = 0;
+    if (r != l || d != u) {
+      DoodleArea area;
+      doodleCursor(S, (r - l) * DOODLE_BALL_STEP, (d - u) * DOODLE_BALL_STEP, area);
+      if (S.doodlePen) { S.doodleDirty = true; doodleEditMs = now; }
+      showDoodle(area);
+    }
+  }
+  else { accY += d - u; accX += r - l; }
   while (accY <= -TRACKBALL_STEP) { accY += TRACKBALL_STEP; accX = 0; handle(EV_UP); }
   while (accY >= TRACKBALL_STEP)  { accY -= TRACKBALL_STEP; accX = 0; handle(EV_DOWN); }
   // horizontal needs a firmer push, since left means "back"
@@ -534,7 +764,11 @@ static void pollKeyboard() {
 static QueueHandle_t touchQ = nullptr;
 static const int TAP_SLOP = 10;      // px a finger may wander and still count as a tap
 static const int DRAG_STEP = 15;     // px of vertical drag per list step (about one row)
+static const int GALLERY_STEP = 40;  // the same in the doodle gallery: with the slop, about one 54 px row
 static const int SWIPE_BACK = 60;    // px of rightward swipe that means "back"
+static const int KEY_SLOP = 20;      // px a finger can move between polls and still be the same press
+static const int PEN_JUMP = 40;      // px between polls that means another finger, once one of two has lifted
+static const uint32_t KEY_REPEAT_AFTER = 450, KEY_REPEAT_EVERY = 90;   // ms, for a held DEL or arrow
 
 static bool i2cReadReg(uint8_t addr, uint8_t reg, uint8_t* out, uint8_t n) {
   Wire.beginTransmission(addr);
@@ -558,42 +792,135 @@ static void touchDefaultCal() {
   memcpy(tcal, t, sizeof tcal);
 }
 
-// One touch point in screen coordinates. false = no finger (or the chip didn't answer).
-static bool touchRead(int& x, int& y, int& rx, int& ry) {
-  uint8_t d[5];
-  if (!i2cReadReg(TOUCH_ADDR, 0x02, d, 5)) return false;   // TD_STATUS, P1_XH, P1_XL, P1_YH, P1_YL
-  uint8_t n = d[0] & 0x0F;
-  if (n == 0 || n > 2) return false;
-  rx = ((d[1] & 0x0F) << 8) | d[2];
-  ry = ((d[3] & 0x0F) << 8) | d[4];
-  float sx = tcal[0] * rx + tcal[1] * ry + tcal[2];
-  float sy = tcal[3] * rx + tcal[4] * ry + tcal[5];
-  x = constrain((int)lroundf(sx), 0, SCREEN_W - 1);
-  y = constrain((int)lroundf(sy), 0, SCREEN_H - 1);
-  return true;
+// Up to two fingers in screen coordinates. Returns how many (0 also if the chip didn't answer).
+static int touchRead(TouchPt out[2]) {
+  uint8_t d[11];                                           // TD_STATUS, then XH XL YH YL WEIGHT MISC per point
+  if (!i2cReadReg(TOUCH_ADDR, 0x02, d, sizeof d)) return 0;
+  int n = d[0] & 0x0F;
+  if (n > 2) return 0;
+  for (int i = 0; i < n; i++) {
+    const uint8_t* p = d + 1 + i * 6;
+    int rx = ((p[0] & 0x0F) << 8) | p[1], ry = ((p[2] & 0x0F) << 8) | p[3];
+    float sx = tcal[0] * rx + tcal[1] * ry + tcal[2];
+    float sy = tcal[3] * rx + tcal[4] * ry + tcal[5];
+    out[i] = {constrain((int)lroundf(sx), 0, SCREEN_W - 1), constrain((int)lroundf(sy), 0, SCREEN_H - 1), rx, ry};
+  }
+  return n;
+}
+
+// Typing: which of the fingers now on the glass weren't there at the last poll? Fast typists put the next
+// finger down before lifting the last one. Fingers are paired up closest first; one that moved further than
+// KEY_SLOP between two polls is a new press, not the old finger. Returns a bit mask of indexes into now[].
+static int newFingers(const TouchPt* now, int n, const TouchPt* before, int nBefore) {
+  int fresh = (1 << n) - 1, used = 0;
+  for (;;) {
+    int best = KEY_SLOP * KEY_SLOP + 1, bi = 0, bj = 0;
+    for (int i = 0; i < n; i++)
+      for (int j = 0; j < nBefore; j++) {
+        int dx = now[i].x - before[j].x, dy = now[i].y - before[j].y, d = dx * dx + dy * dy;
+        if ((fresh & (1 << i)) && !(used & (1 << j)) && d < best) { best = d; bi = i; bj = j; }
+      }
+    if (best > KEY_SLOP * KEY_SLOP) return fresh;
+    fresh &= ~(1 << bi);
+    used |= 1 << bj;
+  }
 }
 
 static void sendTouch(TouchKind k, int x = 0, int y = 0, int rx = 0, int ry = 0) {
   TouchEv ev = {k, (int16_t)x, (int16_t)y, (int16_t)rx, (int16_t)ry};
-  xQueueSend(touchQ, &ev, 0);
+  xQueueSend(touchQ, &ev, k == TE_PEN || k == TE_PENUP ? pdMS_TO_TICKS(500) : 0);   // a stroke must not lose its end
 }
+
+static int dist2(const TouchPt& a, const TouchPt& b) { return (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y); }
 
 static void inputTask(void*) {
   bool was = false, dragged = false;
+  bool typing = false;                 // this touch began on the on-screen keyboard
+  bool drawing = false, lifted = false;   // this touch began on the doodle canvas; its finger has since lifted
+  bool gaming = false;                 // this touch began in RUNNER
+  TouchPt pen = {};
+  TouchPt held[2], key = {};
+  int nHeld = 0, gone = 0;
+  uint32_t repeatAt = 0;
   int x0 = 0, y0 = 0, rx0 = 0, ry0 = 0, lx = 0, ly = 0, acc = 0;
   bool btnDown = false, btnLong = false;
   uint8_t btnStable = 0;
   uint32_t btnAt = 0;
   for (;;) {
-    int x, y, rx, ry;
-    bool down = touchRead(x, y, rx, ry);
-    if (down && !was) { x0 = lx = x; y0 = ly = y; rx0 = rx; ry0 = ry; dragged = false; acc = 0; }
+    TouchPt p[2] = {};
+    int n = touchRead(p), x = p[0].x, y = p[0].y;
+    bool down = n > 0;
+    if (down && !was && !typing && uiKeyboardUp(S) && y >= KB_TOP) { typing = true; nHeld = 0; }
+    if (typing) {                                                // keys act on touch-down, no taps or swipes
+      if (down) {
+        int fresh = newFingers(p, n, held, nHeld);
+        for (int i = 0; i < n; i++) {
+          if (fresh & (1 << i)) {
+            key = p[i];
+            sendTouch(TE_KEY, key.x, key.y, key.rawX, key.rawY);
+            repeatAt = millis() + KEY_REPEAT_AFTER;
+          }
+          held[i] = p[i];
+        }
+        nHeld = n;
+        gone = 0;
+        bool still = n == 1 && !newFingers(p, 1, &key, 1);       // only the key pressed last, held in place
+        if (still && (int32_t)(millis() - repeatAt) >= 0) {
+          sendTouch(TE_REPEAT, key.x, key.y);
+          repeatAt = millis() + KEY_REPEAT_EVERY;
+        }
+      } else if (++gone >= 2) { typing = false; gone = 0; }      // two empty polls: one can be a missed read
+      down = false;                                              // nothing for the gesture code below
+    }
+    if (down && !was && !drawing && S.screen == SCR_DOODLE && y < DOODLE_H) {
+      drawing = true;
+      lifted = false;
+      nHeld = 1;
+      pen = p[0];
+      sendTouch(TE_PEN, x, y);
+    }
+    if (drawing) {                                               // every move is a pen stroke, down to single pixels
+      if (down) {
+        const TouchPt& f = n == 2 && dist2(p[1], pen) < dist2(p[0], pen) ? p[1] : p[0];   // ignore a second finger
+        if (!lifted && n < nHeld && dist2(f, pen) > PEN_JUMP * PEN_JUMP) { lifted = true; sendTouch(TE_PENUP); }
+        if (!lifted && dist2(f, pen)) { pen = f; sendTouch(TE_PEN, f.x, f.y); }
+        nHeld = n;
+        gone = 0;
+      } else if (++gone >= 2) {
+        if (!lifted) sendTouch(TE_PENUP);
+        drawing = false;
+        gone = 0;
+      }
+      down = false;
+    }
+    if (down && !was && !gaming && S.screen == SCR_RUNNER) { gaming = true; nHeld = 0; }
+    if (gaming) {                                                // every finger is a key held down, no taps or swipes
+      if (down) {
+        const int fresh = newFingers(p, n, held, nHeld);
+        uint8_t keys = 0;
+        for (int i = 0; i < n; i++) {
+          const UiHit h = S.screen == SCR_RUNNER ? uiHitTest(S, p[i].x, p[i].y) : UiHit{HIT_NONE, 0};
+          if (h.kind == HIT_KEY) keys |= h.index;
+          if (fresh & (1 << i)) {
+            if (h.kind == HIT_KEY) padPressed |= h.index;        // kept until read, so a quick tap isn't lost
+            else if (h.kind == HIT_BACK) sendTouch(TE_BACK);
+          }
+          held[i] = p[i];
+        }
+        nHeld = n;
+        gone = 0;
+        padHeld = keys;
+      } else if (++gone >= 2) { gaming = false; gone = 0; padHeld = 0; }
+      down = false;
+    }
+    if (down && !was) { x0 = lx = x; y0 = ly = y; rx0 = p[0].rawX; ry0 = p[0].rawY; dragged = false; acc = 0; }
     else if (down) {
+      const int step = S.screen == SCR_DOODLES ? GALLERY_STEP : DRAG_STEP;
       if (!dragged && (abs(x - x0) > TAP_SLOP || abs(y - y0) > TAP_SLOP)) dragged = true;
       if (dragged && abs(y - y0) > abs(x - x0)) {                // vertical drag scrolls lists
         acc += y - ly;
-        while (acc <= -DRAG_STEP) { acc += DRAG_STEP; sendTouch(TE_STEP, +1); }   // finger up -> next item
-        while (acc >= DRAG_STEP)  { acc -= DRAG_STEP; sendTouch(TE_STEP, -1); }
+        while (acc <= -step) { acc += step; sendTouch(TE_STEP, +1); }   // finger up -> next item
+        while (acc >= step)  { acc -= step; sendTouch(TE_STEP, -1); }
       }
       lx = x; ly = y;
     } else if (was) {                                            // finger lifted
@@ -642,25 +969,59 @@ static bool initTouch() {
 }
 
 static void startInputTask() {
-  touchQ = xQueueCreate(16, sizeof(TouchEv));
+  touchQ = xQueueCreate(64, sizeof(TouchEv));    // pen strokes send up to 100 points a second
   xTaskCreatePinnedToCore(inputTask, "input", 4096, nullptr, 2, nullptr, 0);
 }
 
 static void onTap(const TouchEv& ev) {
   UiHit h = uiHitTest(S, ev.x, ev.y);
-  static const char* const HN[] = {"none", "back", "item", "action"};
+  static const char* const HN[] = {"none", "back", "item", "action", "key", "text"};
   LOG("[touch] tap raw=(%d,%d) screen=(%d,%d) scr=%d hit=%s %d\n", ev.rawX, ev.rawY, ev.x, ev.y, S.screen,
       HN[h.kind], h.index);
+  if (h.kind != HIT_ACTION && S.confirm) { S.confirm = false; dirty = true; }
   switch (h.kind) {
     case HIT_BACK:   handle(EV_LEFT); break;
-    case HIT_ACTION: handle(EV_CLICK); break;
+    case HIT_ACTION:
+      if (S.screen == SCR_DOODLES && S.notesOk) handle(EV_KEY, 'd');   // a click would open it
+      else handle(EV_CLICK);
+      break;
+    case HIT_KEY:                                     // the doodle tool strip. Keyboard keys come as TE_KEY
+      if (S.screen == SCR_DOODLE) handle(EV_KEY, h.index);
+      break;
     case HIT_ITEM:
       if (S.screen == SCR_HOME)       { S.menuSel = h.index; handle(EV_CLICK); }
       else if (S.screen == SCR_TOOLS) { S.toolSel = h.index; handle(EV_CLICK); }
       else if (S.screen == SCR_FILES) { S.fileSel = h.index; handle(EV_CLICK); }
+      else if (S.screen == SCR_NOTES) { S.noteSel = h.index; handle(EV_CLICK); }
+      else if (S.screen == SCR_DOODLES) { S.doodleSel = h.index; handle(EV_CLICK); }
       else if (S.screen == SCR_SCAN)  { S.netSel = h.index; dirty = true; }
       break;
+    case HIT_TEXT:
+      S.kbOpen = true;
+      if (S.screen == SCR_NOTE) { S.noteCur = h.index; noteShowCursor(S); }
+      dirty = true;
+      break;
     default: break;
+  }
+}
+
+// A key on the on-screen keyboard. Characters go through handle() like a real keyboard's.
+static void onKey(const TouchEv& ev) {
+  UiHit h = uiHitTest(S, ev.x, ev.y);
+  if (h.kind != HIT_KEY) return;                      // the keyboard closed while this was queued
+  char k = h.index;
+  if (ev.kind == TE_REPEAT && k != '\b' && k != KB_LEFT && k != KB_RIGHT) return;
+  S.kbPress = k;
+  S.kbPressMs = millis();
+  dirty = true;
+  switch (k) {
+    case KB_HIDE:    S.kbOpen = false; if (S.screen == SCR_NOTE) noteScroll(S, 0); break;
+    case KB_LETTERS: S.kbLayer = 0; break;
+    case KB_NUMBERS: S.kbLayer = 1; break;
+    case KB_SYMBOLS: S.kbLayer = 2; break;
+    case KB_LEFT:    noteMove(S, -1); break;
+    case KB_RIGHT:   noteMove(S, 1); break;
+    default:         handle(EV_KEY, k); break;
   }
 }
 
@@ -733,6 +1094,8 @@ static void calTap(int rx, int ry) {
 
 static void pollTouch() {
   TouchEv ev;
+  DoodleArea drawn;
+  static int points = 0;
   while (xQueueReceive(touchQ, &ev, 0) == pdTRUE) {
     if (ev.kind == TE_CAL) { startCalibration(); continue; }
     if (S.screen == SCR_TOUCHCAL) {
@@ -740,27 +1103,134 @@ static void pollTouch() {
       else if (ev.kind == TE_BUTTON) { LOG("[cal] cancelled\n"); openScreen(SCR_HOME); }
       continue;
     }
+    if (S.screen == SCR_DOODLE) {
+      if (ev.kind == TE_PEN) {
+        doodlePenTo(S, ev.x, ev.y, drawn);
+        S.doodleDirty = true;
+        doodleEditMs = millis();
+        points++;
+        continue;
+      }
+      if (ev.kind == TE_PENUP) {
+        if (!S.doodlePen) continue;
+        S.doodlePen = false;
+        showDoodle(drawn);
+        LOG("[doodle] stroke: %d points, last update draw=%luus push=%luus\n", points, (unsigned long)drawUs,
+            (unsigned long)pushUs);
+        points = 0;
+        drawn = DoodleArea();
+        drawn.add(0, DOODLE_H, SCREEN_W, SCREEN_H);   // UNDO and CLEAR may have lit up
+        showDoodle(drawn);
+        drawn = DoodleArea();
+        continue;
+      }
+      if (ev.kind == TE_STEP || ev.kind == TE_BACK) continue;   // a finger sliding along the tool strip
+    }
     switch (ev.kind) {
       case TE_TAP:    onTap(ev); break;
+      case TE_KEY:
+      case TE_REPEAT: onKey(ev); break;
       case TE_STEP:   handle(ev.x > 0 ? EV_DOWN : EV_UP); break;
       case TE_BACK:   LOG("[touch] swipe back\n"); handle(EV_LEFT); break;
       case TE_BUTTON: LOG("[btn] BOOT\n"); handle(BUTTON_EVENT); break;
       default: break;
     }
   }
+  showDoodle(drawn);
 }
 #endif
+
+// ===========================================================================
+//  RUNNER: feeds the keys and the passing time to the game (runner.cpp) and shows it
+// ===========================================================================
+// The T-Deck's keyboard doesn't report when a key is let go. So a direction key starts the run and the opposite one
+// stops it, and Space is a full jump. The trackball button does report it, so a short click is a short hop.
+static int8_t deckDir = 0;
+static uint32_t deckJumpMs = 0;           // Space was pressed at this time; 0 = no jump going on
+
+static void runnerDeckKey(Ev e, char key) {
+  const char k = e == EV_KEY ? tolower(key) : 0;
+  if (e == EV_LEFT || k == 'a') deckDir = deckDir > 0 ? 0 : -1;
+  else if (e == EV_RIGHT || k == 'd') deckDir = deckDir < 0 ? 0 : 1;
+  else if (e == EV_DOWN || k == 's') deckDir = 0;
+  else if (e == EV_CLICK || e == EV_UP || k == ' ' || k == 'w') {
+    padPressed |= RK_JUMP;
+    if (e != EV_CLICK) deckJumpMs = millis();
+  }
+}
+
+static uint8_t runnerDeckHeld() {
+  if (S.run.state != RS_PLAY) deckDir = 0;
+  if (deckJumpMs && millis() - deckJumpMs > 400) deckJumpMs = 0;
+  const bool jump = deckJumpMs || digitalRead(PIN_BUTTON) == LOW;
+  return (deckDir < 0 ? RK_LEFT : deckDir > 0 ? RK_RIGHT : 0) | (jump ? RK_JUMP : 0);
+}
+
+// Takes the steps that are due, then pushes the play area, plus the status line and the pad when they changed.
+// Those two are a quarter of the screen, so leaving them out buys frame rate.
+static void pollRunner() {
+  static uint32_t lastUs = 0, owed = 0;   // owed: time not played yet, in 1/RUN_HZ us
+  static uint32_t shownMs = 0;
+  static uint64_t shownStatus = 0;
+  static uint8_t shownKeys = 0;
+  static uint32_t frames = 0, playMs = 0; // of this life, for the log
+  const uint32_t now = micros();
+  owed += std::min(now - lastUs, (uint32_t)100000) * RUN_HZ;    // after a hitch, or on arrival: at most 6 steps
+  lastUs = now;
+  const int steps = owed / 1000000;
+  if (!steps) return;
+  owed -= steps * 1000000;
+
+  uint8_t pressed = padPressed.exchange(0);
+  const uint8_t held = S.touchUi ? padHeld.load() : runnerDeckHeld();
+  const RunState before = S.run.state;
+  const uint32_t best = S.run.best, fastest = S.run.fastest;
+  for (int i = 0; i < steps; i++) { runnerStep(S.run, held | pressed, pressed); pressed = 0; }
+  if (S.run.best != best) prefs.putUInt("runbest", S.run.best);
+  if (S.run.fastest != fastest) prefs.putUInt("runfast", S.run.fastest);
+  if (S.run.state != before) {
+    static const char* const RS_NAMES[] = {"title", "play", "paused", "hit", "over", "clear"};
+    if (before == RS_PLAY && frames)
+      LOG("[runner] %lu frames in %lu ms, last draw=%luus push=%luus\n", (unsigned long)frames,
+          (unsigned long)(millis() - playMs), (unsigned long)drawUs, (unsigned long)pushUs);
+    LOG("[runner] %s: score %d, %d chips, %d lives, col %d\n", RS_NAMES[S.run.state], S.run.score, S.run.chips,
+        S.run.lives, (int)(S.run.x >> 8) / RUN_TILE);
+    frames = 0;
+    playMs = millis();
+  }
+
+  const uint64_t status = S.run.score | (uint64_t)S.run.timeLeft / RUN_HZ << 32 | (uint64_t)S.run.lives << 48 |
+                          (uint64_t)S.run.shield << 56;
+  if (dirty) { shownStatus = ~0ull; shownKeys = 0xFF; return; }   // loop() draws the whole screen now
+  if (S.run.state == before && !runnerMoving(S.run) && millis() - shownMs < 100) return;   // only a blinking line
+  DoodleArea area;
+  area.add(0, status != shownStatus ? 0 : RUN_TOP, SCREEN_W, S.run.keys != shownKeys ? SCREEN_H : RUN_PAD_Y);
+  render(&area);
+  shownStatus = status;
+  shownKeys = S.run.keys;
+  shownMs = millis();
+  frames++;
+}
 
 // ===========================================================================
 //  Screens and navigation
 // ===========================================================================
 static void openScreen(Screen next) {
+  if (next == SCR_DOODLES && !initDoodles()) return;
   if (S.screen == SCR_SCAN && next != SCR_SCAN) stopWifi();
+  if (S.screen == SCR_NOTE && next != SCR_NOTE) saveNote();
+  if (S.screen == SCR_DOODLE && next != SCR_DOODLE) { saveDoodle(); S.doodlePen = false; }
+  S.kbOpen = false;
+  S.kbLayer = 0;
+  S.confirm = false;
   S.screen = next;
   switch (next) {
     case SCR_SCAN:   startScan(); break;
     case SCR_COMMS:  S.unread = 0; break;
     case SCR_SYSTEM: readSystem(); break;
+    case SCR_NOTES:  if (mountNotes()) loadNotes(S.noteId); break;
+    case SCR_DOODLES: if (mountNotes()) loadDoodles(S.doodleId); break;
+    case SCR_RUNNER: runnerOpen(S.run); padPressed = 0; break;
     case SCR_FILES:  if (mountSD()) loadDir(); break;
     default: break;
   }
@@ -782,6 +1252,11 @@ static void moveList(int& sel, int& scroll, int count, int rows, int delta) {
   if (sel >= scroll + rows) scroll = sel - rows + 1;
 }
 
+// Dragging on a touch board scrolls the view itself, with no selection to push along.
+static void scrollRows(int& scroll, int count, int rows, int delta) {
+  scroll = constrain(scroll + delta, 0, std::max(0, count - rows));
+}
+
 static void filesBack() {
   if (strcmp(S.path, "/") == 0) { openScreen(SCR_HOME); return; }
   char* slash = strrchr(S.path, '/');
@@ -797,12 +1272,18 @@ static void handle(Ev e, char key) {
   dirty = true;
   bool enter = e == EV_KEY && (key == '\r' || key == '\n');
   bool bksp = e == EV_KEY && key == 0x08;
+  bool confirmed = S.confirm;                 // any other input cancels a pending DELETE / ERASE
+  S.confirm = false;
 
   if (S.screen == SCR_COMMS && e == EV_KEY) {
     size_t len = strlen(S.input);
     if (enter) sendMessage();
-    else if (bksp) { if (len) S.input[len - 1] = 0; else openScreen(SCR_HOME); }
+    else if (bksp) { if (len) S.input[len - 1] = 0; else if (!S.touchUi) openScreen(SCR_HOME); }
     else if (key >= 32 && key <= 126 && len < sizeof S.input - 1) { S.input[len] = key; S.input[len + 1] = 0; }
+    return;
+  }
+  if (S.screen == SCR_NOTE && e == EV_KEY) {
+    if (bksp ? noteBackspace(S) : noteInsert(S, enter ? '\n' : key)) { S.noteDirty = true; noteEditMs = millis(); }
     return;
   }
   if (enter) e = EV_CLICK;
@@ -810,8 +1291,14 @@ static void handle(Ev e, char key) {
 
   switch (S.screen) {
     case SCR_HOME:
+      if (S.touchUi && (e == EV_UP || e == EV_DOWN)) {
+        scrollRows(S.menuTop, MENU_COUNT, MENU_ROWS, e == EV_UP ? -1 : 1);
+        S.menuSel = constrain(S.menuSel, S.menuTop, S.menuTop + MENU_ROWS - 1);
+        break;
+      }
       if (e == EV_UP)   S.menuSel = (S.menuSel + MENU_COUNT - 1) % MENU_COUNT;
       if (e == EV_DOWN) S.menuSel = (S.menuSel + 1) % MENU_COUNT;
+      moveList(S.menuSel, S.menuTop, MENU_COUNT, MENU_ROWS, 0);
       if (e == EV_CLICK) openScreen((Screen)(SCR_SYSTEM + S.menuSel));
       break;
 
@@ -838,6 +1325,91 @@ static void handle(Ev e, char key) {
       }
       break;
 
+    case SCR_NOTES:
+      if (back) openScreen(SCR_HOME);
+      else if (!S.notesOk) {
+        if (e == EV_CLICK && !confirmed) S.confirm = true;
+        else if (e == EV_CLICK && mountNotes(true)) loadNotes();
+      }
+      else if (e == EV_UP)   moveList(S.noteSel, S.noteTop, S.noteCount + 1, NOTE_ROWS, -1);
+      else if (e == EV_DOWN) moveList(S.noteSel, S.noteTop, S.noteCount + 1, NOTE_ROWS, 1);
+      else if (e == EV_CLICK) {
+        if (S.noteSel) openNote(S.notes[S.noteSel - 1].id);
+        else if (S.noteCount < MAX_NOTES) openNote(0);
+      } else if (e == EV_KEY && (key == 'd' || key == 'D') && S.noteSel) {
+        if (!confirmed) S.confirm = true;
+        else { deleteNote(S.notes[S.noteSel - 1].id); loadNotes(); }
+      }
+      break;
+
+    case SCR_NOTE:    // characters are handled above
+      if (back) {
+        bool warned = S.noteFailed;
+        if (saveNote() || warned) openScreen(SCR_NOTES);    // a failed save shows first; back again leaves anyway
+      }
+      else if (e == EV_UP || e == EV_DOWN) {
+        int d = e == EV_UP ? -1 : 1;
+        if (S.touchUi) noteScroll(S, d);
+        else noteMoveLine(S, d);
+      }
+      else if (e == EV_RIGHT) noteMove(S, 1);
+      else if (e == EV_CLICK && S.touchUi && S.noteId) {    // the DELETE button
+        if (!confirmed) { S.confirm = true; break; }
+        deleteNote(S.noteId);
+        S.noteId = 0;
+        S.noteDirty = false;
+        openScreen(SCR_NOTES);
+      }
+      break;
+
+    case SCR_DOODLES:
+      if (bksp || (back && (S.touchUi || !S.notesOk || S.doodleSel % DOODLE_COLS == 0))) openScreen(SCR_HOME);
+      else if (!S.notesOk) {
+        if (e == EV_CLICK && !confirmed) S.confirm = true;
+        else if (e == EV_CLICK && mountNotes(true)) loadDoodles();
+      }
+      else if (S.touchUi && (e == EV_UP || e == EV_DOWN)) {
+        scrollRows(S.doodleTop, S.doodleCount / DOODLE_COLS + 1, DOODLE_ROWS, e == EV_UP ? -1 : 1);
+        int col = S.doodleSel % DOODLE_COLS, row = S.doodleSel / DOODLE_COLS;    // DELETE needs it in sight
+        row = constrain(row, S.doodleTop, S.doodleTop + DOODLE_ROWS - 1);
+        S.doodleSel = std::min(row * DOODLE_COLS + col, S.doodleCount);
+      }
+      else if (e == EV_UP)    { if (S.doodleSel >= DOODLE_COLS) moveDoodleSel(-DOODLE_COLS); }
+      else if (e == EV_DOWN)  moveDoodleSel(DOODLE_COLS);
+      else if (e == EV_LEFT)  moveDoodleSel(-1);
+      else if (e == EV_RIGHT) moveDoodleSel(1);
+      else if (e == EV_CLICK) {
+        if (S.doodleSel) openDoodle(S.doodles[S.doodleSel - 1]);
+        else if (S.doodleCount < MAX_DOODLES) openDoodle(0);
+      } else if (e == EV_KEY && (key == 'd' || key == 'D') && S.doodleSel) {
+        if (!confirmed) { S.confirm = true; break; }
+        uint16_t id = S.doodles[S.doodleSel - 1];
+        bool ok = LittleFS.remove(doodlePath(id));
+        LOG("[doodle] delete %u %s\n", id, ok ? "ok" : "FAILED");
+        loadDoodles();
+      }
+      break;
+
+    case SCR_DOODLE:  // pen strokes don't come through here: see pollTouch() and pollTrackball()
+      if (back) {
+        bool warned = S.doodleFailed;
+        if (saveDoodle() || warned) openScreen(SCR_DOODLES);    // like a note: a failed save shows first
+      }
+      else if (e == EV_KEY) {
+        if (doodleKey(S, key)) { S.doodleDirty = true; doodleEditMs = millis(); }
+      }
+      else if (e == EV_CLICK && !S.touchUi) {
+        DoodleArea area;                                        // unused: handle() has asked for a full redraw
+        if (S.doodlePen) S.doodlePen = false;
+        else { doodlePenTo(S, S.doodleX, S.doodleY, area); S.doodleDirty = true; doodleEditMs = millis(); }
+      }
+      break;
+
+    case SCR_RUNNER:  // the pad on touch boards doesn't come through here: see inputTask()
+      if (bksp || (S.touchUi && back)) { if (!runnerBack(S.run)) openScreen(SCR_HOME); }
+      else if (!S.touchUi) runnerDeckKey(e, key);
+      break;
+
     case SCR_FILES:
       if (!S.sdOk) {
         if (back) openScreen(SCR_HOME);
@@ -856,6 +1428,12 @@ static void handle(Ev e, char key) {
       break;
 
     case SCR_COMMS:   // non-keyboard input on COMMS
+      if (S.touchUi && e == EV_CLICK) {     // the footer button: sends the text, or a PING if there is none
+        if (!S.input[0]) snprintf(S.input, sizeof S.input, "PING");
+        sendMessage();
+        break;
+      }
+      [[fallthrough]];
     case SCR_SYSTEM:
       if (back || e == EV_CLICK) openScreen(SCR_HOME);
       break;
@@ -884,6 +1462,10 @@ static void bootDone(int i, uint8_t status) {
 }
 
 void setup() {
+  // With the defaults, every log line blocks for up to 2 s once a monitor has been opened and closed again:
+  // USB is still plugged in, but nobody empties the buffer. Never wait, and buffer enough for a burst.
+  Serial.setTxBufferSize(4096);
+  Serial.setTxTimeoutMs(0);
   Serial.begin(115200);
 #ifdef PIN_POWER_ON
   pinMode(PIN_POWER_ON, OUTPUT);
@@ -915,10 +1497,14 @@ void setup() {
   S.brightness = prefs.getUChar("bright", DEFAULT_BRIGHTNESS);
   S.scanlines = prefs.getBool("scan", DEFAULT_SCANLINES);
   S.glow = prefs.getBool("glow", DEFAULT_GLOW);
+  S.run.best = prefs.getUInt("runbest", 0);
+  S.run.fastest = prefs.getUInt("runfast", 0);
   S.title = DECK_TITLE;
-  S.freqMhz = LORA_FREQ_MHZ;
+  S.freqMhz = RADIO_FREQ_MHZ;
   S.touchUi = HAS_TOUCH;
-  S.hasRadio = HAS_LORA;
+  S.hasRadio = HAS_LORA;               // initRadio() clears it if an add-on module doesn't answer
+  S.radioAddon = HAS_LORA && RADIO_OPTIONAL;
+  S.radioName = RADIO_NAME;
   S.boardName = BOARD_NAME;
   S.bootTotal = 4 + HAS_KEYBOARD + HAS_TRACKBALL + HAS_LORA + HAS_TOUCH;   // + DISPLAY, SD, BATTERY, SYSTEM
   S.screen = SCR_BOOT;
@@ -960,9 +1546,9 @@ void setup() {
 #endif
 
 #if HAS_LORA
-  i = bootStep("LORA SX1262");
+  i = bootStep("LORA " RADIO_NAME);
   initRadio();
-  bootDone(i, S.radioOk ? 1 : 2);
+  bootDone(i, S.radioOk ? 1 : S.hasRadio ? 2 : 3);
 #endif
 
   i = bootStep("SD CARD");
@@ -988,6 +1574,9 @@ void setup() {
 }
 
 void loop() {
+  static uint32_t lastLoop = millis(), worstLoop = 0;   // longest pass since boot: how long input can wait
+  worstLoop = std::max(worstLoop, (uint32_t)(millis() - lastLoop));
+  lastLoop = millis();
 #if HAS_TRACKBALL
   pollTrackball();
 #endif
@@ -1001,6 +1590,10 @@ void loop() {
   pollRadio();
 #endif
   pollScan();
+  if (S.screen == SCR_NOTE && S.noteDirty && millis() - noteEditMs > 2000) saveNote();   // a pause in typing
+  if (S.screen == SCR_DOODLE && S.doodleDirty && millis() - doodleEditMs > 4000) saveDoodle();   // or in drawing
+
+  if (S.screen == SCR_RUNNER) pollRunner();
 
   static uint32_t lastSlow = 0;
   if (millis() - lastSlow > 1000) {
@@ -1009,16 +1602,19 @@ void loop() {
     readSystem();
     static uint8_t tick = 0;
     if (++tick % 5 == 0)
-      LOG("[stat] up=%lus scr=%d batt=%lumV(pin) %.2fV %d%% heap=%lu psram=%lu draw=%luus push=%luus in=%d rf=%d(%d) sd=%d\n",
+      LOG("[stat] up=%lus scr=%d batt=%lumV(pin) %.2fV %d%% heap=%lu psram=%lu draw=%luus push=%luus worst=%lums in=%d rf=%d(%d) sd=%d\n",
           (unsigned long)S.uptimeS, S.screen, (unsigned long)battRawMv, S.battV, S.battPct,
           (unsigned long)S.heapFree, (unsigned long)S.psramFree, (unsigned long)drawUs, (unsigned long)pushUs,
-          S.inputOk, S.radioOk, radioErr, S.sdOk);
+          (unsigned long)worstLoop, S.inputOk, S.radioOk, radioErr, S.sdOk);
   }
 
   uint32_t interval = 1000;
   if (S.screen == SCR_HOME) interval = 90;                      // twinkling stars, beacon
   else if (S.screen == SCR_SCAN && S.scanning) interval = 50;   // radar sweep
   else if (S.screen == SCR_COMMS) interval = 250;               // cursor blink
+  else if (S.screen == SCR_NOTE) interval = 250;
+  else if (S.screen == SCR_DOODLE) interval = UINT32_MAX;       // nothing moves, and a full push would stall the pen
+  else if (S.screen == SCR_RUNNER) interval = UINT32_MAX;       // pollRunner() draws the frames
   else if (S.screen == SCR_TOUCHCAL) interval = 150;            // blinking crosshair
   if (dirty || millis() - lastFrame >= interval) render();
   delay(2);
