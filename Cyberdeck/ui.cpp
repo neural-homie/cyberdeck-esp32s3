@@ -196,6 +196,63 @@ static void box(Canvas& g, int x, int top, int w, int bottom, int seed, uint32_t
   windows(g, x, top, w, bottom, seed, t);
 }
 
+// The Space Needle, in neon. It is two pixels wide at its axis, so every part is mirrored around NEEDLE_X and NEEDLE_X + 1.
+static const int NEEDLE_X = 234;
+
+static void needleRow(Canvas& g, int y, int half, uint16_t c) { g.hline(NEEDLE_X - half, y, 2 * half + 2, c); }
+
+static void spaceNeedle(Canvas& g, uint32_t t) {
+  const int WAIST = GROUND - 92, NECK = GROUND - 127;   // where the legs come closest, and where they meet the top house
+
+  g.fillRect(NEEDLE_X - 1, NECK, 4, GROUND - NECK, C_BUILDING);   // elevator core
+
+  // legs: wide at the ground, pinched at the waist, flaring out again under the top house
+  for (int y = NECK; y < GROUND; y++) {
+    int d = y - WAIST;
+    int half = d > 0 ? 3 + (d * d * 10 + 4232) / 8464 : 3 + (d * d * 4 + 612) / 1225;
+    if (y > WAIST && (GROUND - y) % 13 == 0) needleRow(g, y, half, C_SOFT);   // braces
+    g.hline(NEEDLE_X - half - 1, y, 2, C_MID);
+    g.hline(NEEDLE_X + 1 + half, y, 2, C_MID);
+  }
+
+  // elevator car, riding up and down
+  const int travel = GROUND - 5 - NECK;
+  int car = (t / 60) % (2 * travel);
+  if (car > travel) car = 2 * travel - car;
+  g.fillRect(NEEDLE_X, NECK + car, 2, 4, C_WIN_ON);
+
+  // low deck
+  needleRow(g, GROUND - 28, 9, C_NEON);
+  g.fillRect(NEEDLE_X - 8, GROUND - 27, 18, 3, C_BUILDING);
+  needleRow(g, GROUND - 24, 7, C_MID);
+
+  // top house, from the roof down: half-width of each row
+  static const uint8_t HALF[] = {2, 3, 5, 8, 11, 13, 13, 13, 21, 21, 17, 17, 17, 17, 14, 11, 8};
+  const int rows = sizeof HALF, top = NECK - rows;
+  for (int i = 0; i < rows; i++) {
+    needleRow(g, top + i, HALF[i], C_MID);
+    if (i == 0 || i == rows - 1) continue;
+    int in = HALF[i] - 1;                               // fill as far as the narrower neighbour, so slopes have no gaps
+    if (HALF[i - 1] < in) in = HALF[i - 1];
+    if (HALF[i + 1] < in) in = HALF[i + 1];
+    needleRow(g, top + i, in, C_BUILDING);
+  }
+  for (int x = 1; x < 12; x += 3) {                     // observation deck
+    g.fillRect(NEEDLE_X - x, top + 6, 2, 1, C_WIN_ON); g.fillRect(NEEDLE_X + x, top + 6, 2, 1, C_WIN_ON);
+  }
+  for (int x = -15; x <= 15; x += 3) g.fillRect(NEEDLE_X + x, top + 11, 2, 2, C_WIN_ON);   // restaurant
+
+  // neon halo, with a light running around it: across the front, then out of sight behind
+  g.fillRect(NEEDLE_X - 21, top + 8, 44, 2, C_NEON);
+  int run = (t / 40) % 100;
+  if (run < 42) g.fillRect(NEEDLE_X - 21 + run, top + 8, 3, 2, C_WIN_ON);
+
+  // spire and beacon
+  g.fillRect(NEEDLE_X, top - 14, 2, 14, C_MID);
+  needleRow(g, top - 5, 2, C_MID);
+  g.fillRect(NEEDLE_X, top - 17, 2, 2, (t % 1400) < 650 ? C_ALERT : C_DIM);
+}
+
 static void drawSkyline(Canvas& g, const UiState& s) {
   uint32_t t = s.ms;
 
@@ -248,13 +305,7 @@ static void drawSkyline(Canvas& g, const UiState& s) {
   g.vline(209, GROUND - 60, 4, C_MID); g.vline(216, GROUND - 60, 4, C_MID);
   g.fillRect(208, GROUND - 67, 10, 7, C_BUILDING); g.rect(208, GROUND - 67, 10, 7, C_MID);
 
-  // radio mast tower with blinking beacon
-  box(g, 222, GROUND - 72, 26, GROUND, 6, t);
-  box(g, 228, GROUND - 92, 14, GROUND - 72, 7, t);
-  g.fillRect(234, GROUND - 136, 2, 44, C_MID);
-  for (int y = GROUND - 128; y < GROUND - 94; y += 8) g.hline(231, y, 8, C_MID);
-  bool beacon = (t % 1400) < 650;
-  g.fillRect(234, GROUND - 139, 2, 2, beacon ? C_ALERT : C_DIM);
+  spaceNeedle(g, t);
 
   // domed hall
   box(g, 250, GROUND - 60, 20, GROUND, 8, t);
@@ -276,6 +327,15 @@ static void drawSkyline(Canvas& g, const UiState& s) {
   g.fillRect(275, GROUND - 119, 3, 3, C_BRIGHT);
 
   box(g, 290, GROUND - 46, 16, GROUND, 10, t);
+
+  // neon on the neighbours: a lit crown on the stepped tower, and a blade sign on the slim one that flickers now and then
+  g.hline(188, GROUND - 94, 10, C_NEON);
+  uint16_t sign = hash32(t / 110) % 23 ? C_NEON : C_DIM;
+  g.fillRect(265, GROUND - 95, 7, 25, C_INK);
+  g.rect(265, GROUND - 95, 7, 25, sign);
+  for (int y = GROUND - 92; y < GROUND - 73; y += 5) {
+    g.hline(267, y, 3, sign); g.px(268, y + 1, sign); g.hline(267, y + 2, 3, sign);
+  }
 
   g.hline(156, GROUND, 152, C_MID);
 }

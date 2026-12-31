@@ -26,6 +26,7 @@ constexpr uint16_t C_HILITE   = RGB(0x9EE0FF);  // selection bar
 constexpr uint16_t C_INK      = RGB(0x020A1C);  // text on selection bar (never glows)
 constexpr uint16_t C_WARN     = RGB(0xFFB347);
 constexpr uint16_t C_ALERT    = RGB(0xFF5A5A);
+constexpr uint16_t C_NEON     = RGB(0xFF82D8);  // neon pink, home skyline only
 
 struct Canvas {
   uint16_t* fb = nullptr;

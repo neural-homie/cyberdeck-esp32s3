@@ -42,6 +42,8 @@ pixel skyline on the home screen, and eight apps: SYSTEM, SCAN, COMMS, NOTES, DO
 - **One unexplained crash (2026-12-30):** `Interrupt wdt timeout on CPU0`, about 8 s after a reset over USB. The core dump had both cores in
   the FreeRTOS tick, waiting for SYSTIMER (`systimer_ll_is_counter_value_valid`), with every project task asleep in `delay()`. It didn't come
   back in six more resets. If it does, dump the `coredump` partition (0xFF0000, 64 KB) and keep the matching `.elf`.
+- **Space Needle skyline on the home screen (added 2026-12-30): running on the ES3C28P.** Over serial: clean boot, home screen draw ~7.5 ms and push ~83 ms.
+  The user confirmed that the pink looks right on the panel.
 - **T-Deck: compiles but has never run on a T-Deck.** Its pin map, display init, backlight driver, trackball and keyboard code
   come from LilyGO's examples (github.com/Xinyuan-LilyGO/T-Deck). Use the T-Deck checklist below for the first flash.
 - Both builds compile with arduino-cli, esp32 core **3.3.12** and RadioLib **7.8.1**. Each is ~35% of the 3 MB app partition and 20% of RAM,
@@ -186,10 +188,12 @@ backup/               (git-ignored) original firmware dumps; see backup/RESTORE.
   lowercase in the 5×7 font has no room for descenders and looked broken.
 - Selection is a `C_HILITE` filled bar with `C_INK` text. Unavailable items (COMMS without a radio) use `C_DIM`.
 - **Glow rule:** in `composeRow()`, any pixel whose 6-bit green channel is ≥32 glows (except `C_INK`). Of the palette, these glow:
-  BRIGHT, MID, WIN_ON, HILITE, WARN. These don't: SOFT, DIM, FAINT, BUILDING, WIN_OFF, ALERT, INK.
+  BRIGHT, MID, WIN_ON, HILITE, WARN, NEON. These don't: SOFT, DIM, FAINT, BUILDING, WIN_OFF, ALERT, INK.
   Use `C_SOFT` for secondary text so it stays crisp and doesn't bloom. A new colour's glow follows from its green value.
 - **Scanlines:** odd rows are darkened ~20%, but only where the source pixel's 6-bit green is <20 (backgrounds), so text stays sharp.
 - Use `C_WARN` (amber) for warnings and low battery (≤15%). `C_ALERT` (red) is used sparingly (beacon, unread dot).
+- **The home skyline is a cyberpunk neon Seattle**, with the Space Needle (`spaceNeedle()` in `ui.cpp`) at its centre. `C_NEON` (pink) belongs to that
+  skyline only. **Don't make anything else Seattle-themed** (screens, text, RUNNER's city, boot, icons) unless the user explicitly asks for it.
 
 ## Hardware facts
 
