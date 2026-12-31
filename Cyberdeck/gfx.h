@@ -26,6 +26,7 @@ constexpr uint16_t C_HILITE   = RGB(0x9EE0FF);  // selection bar
 constexpr uint16_t C_INK      = RGB(0x020A1C);  // text on selection bar (never glows)
 constexpr uint16_t C_WARN     = RGB(0xFFB347);
 constexpr uint16_t C_ALERT    = RGB(0xFF5A5A);
+constexpr uint16_t C_NEON     = RGB(0xFF82D8);  // neon pink, home skyline only
 
 struct Canvas {
   uint16_t* fb = nullptr;
@@ -53,7 +54,7 @@ struct Canvas {
 };
 
 // Post-process one row: phosphor glow around bright pixels, optional scanlines,
-// then write big-endian RGB565 bytes (what the ST7789 expects) to out[SCREEN_W*2].
-void composeRow(const uint16_t* fb, int y, uint8_t* out, bool glow, bool scanlines);
+// then write big-endian RGB565 bytes (what the ST7789 expects) for columns x0..x1-1 to out[(x1-x0)*2].
+void composeRow(const uint16_t* fb, int y, uint8_t* out, bool glow, bool scanlines, int x0 = 0, int x1 = SCREEN_W);
 
 uint32_t hash32(uint32_t x);

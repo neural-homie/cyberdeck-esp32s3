@@ -18,5 +18,5 @@ Please:
    CLAUDE.md), and back up a board that has never run this firmware.
 5. Show me the backlog from CLAUDE.md and ask what I want next.
 
-Working rules: run `make preview` and look at the PNGs after every UI change, and `make build-all` after every change. Keep ui.cpp and
-gfx.cpp free of Arduino code so the preview keeps working. Commit after each working step.
+Working rules: run `make preview` and look at the PNGs after every UI change, and `make build-all` after every change. Keep ui.cpp, gfx.cpp,
+notes.cpp, doodle.cpp, runner.cpp and runner_art.cpp free of Arduino code so the preview keeps working. Commit after each working step.
